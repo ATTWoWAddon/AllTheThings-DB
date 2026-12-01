@@ -59,6 +59,18 @@ class PublisherTests(unittest.TestCase):
                 publish.prepare(SHA, "123", directory, directory)
             reproduce.assert_not_called()
 
+    def test_historical_artifact_must_match_the_git_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "db").mkdir()
+            (directory / "db" / "data.lua").write_bytes(b"tracked")
+            with patch.object(publish, "source_bundle", return_value=(RUN, {}, None)), \
+                 patch.object(publish, "download", return_value=True), \
+                 patch.object(publish, "tracked_paths", return_value=["data.lua"]), \
+                 patch.object(publish, "unpack_pair", return_value={"data.lua": "0" * 64}):
+                with self.assertRaisesRegex(ValueError, "differs from its tracked Git snapshot"):
+                    publish.prepare(SHA, "123", directory, directory)
+
     def test_partial_draft_and_conflicting_existing_asset(self):
         names = publish.pair_names(SHA)
         expected = {name: "sha256:" + "2" * 64 for name in names}

@@ -141,6 +141,7 @@ def verify_pair(archive, manifest):
                 if member.is_dir() or hashlib.file_digest(data, "sha256").hexdigest() != expected[member.filename]:
                     raise ValueError(f"Checksum mismatch: {member.filename}")
     print(f"Verified {len(expected)} DB files.")
+    return expected
 
 
 def unpack_pair(outer, sha, temp):
@@ -152,8 +153,7 @@ def unpack_pair(outer, sha, temp):
         for path in files:
             with bundle.open(path.name) as src, path.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
-    verify_pair(*files)
-    return files
+    return verify_pair(*files)
 
 
 def verify_release(info, sha, expected, partial=False):
@@ -167,14 +167,17 @@ def verify_release(info, sha, expected, partial=False):
     return set(remote)
 
 
-def reproduce(sha, checkout, output):
-    # Replicate the source ZIP format from the tracked byte-identical snapshot.
-    # The Windows build receipt must independently match BOTH output hashes.
+def tracked_paths(sha, checkout):
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
     if head != sha:
-        raise ValueError("Fallback checkout does not match the upstream commit")
+        raise ValueError("Source checkout does not match the upstream commit")
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "db"], cwd=checkout)
-    paths = sorted(p.decode("utf-8")[3:] for p in tracked.split(b"\0") if p)
+    return sorted(p.decode("utf-8")[3:] for p in tracked.split(b"\0") if p)
+
+
+def reproduce(sha, checkout, output):
+    # The receipt independently verifies the bytes of both reconstructed files.
+    paths = tracked_paths(sha, checkout)
     archive, manifest = [output / name for name in pair_names(sha)]
     checksums = []
     with zipfile.ZipFile(archive, "w") as bundle:
@@ -195,7 +198,13 @@ def prepare(sha, run_id, output, checkout):
     with tempfile.TemporaryDirectory() as directory:
         outer = Path(directory) / "upstream.zip"
         if download(artifact, outer):
-            unpack_pair(outer, sha, output)
+            expected = unpack_pair(outer, sha, output)
+            if not receipt:
+                # Older runs can contain a valid bundle that predates the Git parity gate.
+                tracked = {name: file_digest(checkout / "db" / name).split(":", 1)[1]
+                           for name in tracked_paths(sha, checkout)}
+                if tracked != expected:
+                    raise ValueError("Historical artifact differs from its tracked Git snapshot")
         elif receipt:
             reproduce(sha, checkout, output)
             verify_pair(*files)
