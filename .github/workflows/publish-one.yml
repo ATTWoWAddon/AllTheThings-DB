@@ -1,0 +1,65 @@
+name: Publish one verified DB
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+      run_id:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ATTWoWAddon/AllTheThings
+          ref: ${{ inputs.source_sha }}
+          path: source
+          sparse-checkout: db
+          persist-credentials: false
+      - name: Obtain and verify the source artifact pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_RUN_ID: ${{ inputs.run_id }}
+        run: python -I scripts/publish.py prepare
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-${{ inputs.source_sha }}-${{ inputs.run_id }}
+          path: assets/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-${{ inputs.source_sha }}-${{ inputs.run_id }}
+          path: assets
+      - name: Publish and verify the public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_RUN_ID: ${{ inputs.run_id }}
+        run: python3 -I scripts/publish.py publish

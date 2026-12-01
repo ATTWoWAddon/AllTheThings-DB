@@ -1,0 +1,56 @@
+name: Publish DB
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full upstream commit SHA
+        required: true
+        type: string
+      run_id:
+        description: Upstream Parser Distribution run ID
+        required: true
+        type: string
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-publishing
+  queue: max
+
+jobs:
+  discover:
+    if: github.repository == 'ATTWoWAddon/AllTheThings-DB' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      builds: ${{ steps.find.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test publication checks
+        run: python3 -B -m unittest discover -s tests
+      - name: Select trusted upstream builds
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_RUN_ID: ${{ inputs.run_id }}
+        run: python3 -I scripts/publish.py discover
+
+  distribute:
+    needs: discover
+    if: needs.discover.outputs.builds != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.discover.outputs.builds) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-one.yml
+    with:
+      source_sha: ${{ matrix.build.sha }}
+      run_id: ${{ matrix.build.run_id }}
