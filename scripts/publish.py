@@ -1,4 +1,4 @@
-"""Publish upstream Windows DB bundles to this repository's per-commit releases."""
+"""Publish upstream Windows DB bundles to this repository's weekly releases."""
 
 import argparse
 import hashlib
@@ -12,13 +12,22 @@ import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 SOURCE = "ATTWoWAddon/AllTheThings"
 DESTINATION = "ATTWoWAddon/AllTheThings-DB"
 WORKFLOW = ".github/workflows/ParserDistribution.yml"
-WORKFLOW_ID = 437414375
-SHA = re.compile(r"[0-9a-f]{40}")
+OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+ASSET_LIMIT = 1000
+WEEKLY_NOTES = (
+    "Windows-built AllTheThings databases for source commits with committer dates in this UTC ISO week. "
+    "Bundles can come from master or CI-test. Each asset label identifies its source branch and "
+    "[Parser Distribution](https://github.com/ATTWoWAddon/AllTheThings/actions/workflows/ParserDistribution.yml) "
+    "run. Asset filenames include the Git object format and the "
+    "[source commit](https://github.com/ATTWoWAddon/AllTheThings/commits)."
+)
+LABEL = re.compile(r"(?:master|CI-test) https://github\.com/ATTWoWAddon/AllTheThings/actions/runs/[1-9][0-9]*")
 HASH = re.compile(r"[0-9a-f]{64}")
 TRUSTED_BRANCHES = ("master", "CI-test")
 
@@ -46,20 +55,57 @@ def source_api(path):
             return json.load(response)
 
 
-def release_info(sha):
-    data = gh("release", "view", f"db-{sha}", "--repo", DESTINATION, "--json",
-              "tagName,name,isDraft,isPrerelease,assets,url", optional=True)
-    return json.loads(data) if data is not None else None
+def object_format(sha):
+    if not OID.fullmatch(sha):
+        raise ValueError("Expected a full lowercase Git SHA-1 or SHA-256 object ID")
+    return "sha1" if len(sha) == 40 else "sha256"
+
+
+def asset_key(sha):
+    return f"{object_format(sha)}-{sha}"
+
+
+def weekly_tag(sha):
+    commit = source_api(f"git/commits/{sha}")
+    if commit["sha"] != sha:
+        raise ValueError("Upstream returned a different source commit")
+    timestamp = datetime.fromisoformat(commit["committer"]["date"].replace("Z", "+00:00"))
+    if timestamp.tzinfo is None:
+        raise ValueError("The source commit has no time zone")
+    year, week, _ = timestamp.astimezone(timezone.utc).isocalendar()
+    return f"db-{year:04d}-W{week:02d}"
+
+
+def release_info(tag):
+    # gh release view also finds our drafts before the tag is public.
+    data = gh("release", "view", tag, "--repo", DESTINATION, "--json",
+              "tagName,name,isDraft,isPrerelease,isImmutable,databaseId,url", optional=True)
+    if data is None:
+        return None
+    info = json.loads(data)
+    endpoint = f"repos/{DESTINATION}/releases/{info['databaseId']}/assets?per_page=100"
+    pages = json.loads(gh("api", endpoint, "--paginate", "--slurp"))
+    info["assets"] = [asset for page in pages for asset in page]
+    return info
+
+
+@lru_cache(maxsize=1)
+def workflow_id():
+    workflow = source_api("actions/workflows/" + WORKFLOW.rsplit("/", 1)[1])
+    if workflow["path"] != WORKFLOW:
+        raise ValueError("GitHub returned an unexpected source workflow")
+    return workflow["id"]
 
 
 def trusted_run(run, sha):
-    if (not SHA.fullmatch(sha) or run["path"] != WORKFLOW or run["workflow_id"] != WORKFLOW_ID or
-        any(run[key]["full_name"] != SOURCE for key in ("repository", "head_repository"))):
+    if (not OID.fullmatch(sha) or run["path"] != WORKFLOW or run["workflow_id"] != workflow_id() or
+        any((run.get(key) or {}).get("full_name") != SOURCE for key in ("repository", "head_repository"))):
         raise ValueError("Unexpected source commit, workflow path, or repository")
     branch = run["head_branch"]
     if run["event"] == "push" and branch in TRUSTED_BRANCHES and run["head_sha"] == sha:
         return
-    if run["event"] == "workflow_dispatch" and branch == "master":
+    if (run["event"] == "workflow_dispatch" and branch == "master" and
+        OID.fullmatch(run["head_sha"]) and len(run["head_sha"]) == len(sha)):
         status = source_api(f"compare/{sha}...{run['head_sha']}?per_page=1")["status"]
         if status in ("identical", "ahead"):
             return
@@ -67,7 +113,7 @@ def trusted_run(run, sha):
 
 
 def source_bundle(sha, run_id):
-    if not SHA.fullmatch(sha) or not re.fullmatch(r"[1-9][0-9]*", run_id):
+    if not OID.fullmatch(sha) or not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Expected a full lowercase source SHA and a positive run ID")
     run = source_api(f"actions/runs/{run_id}")
     trusted_run(run, sha)
@@ -76,7 +122,7 @@ def source_bundle(sha, run_id):
               and "windows-latest" in job["labels"]]
     if len(builds) != 1:
         raise ValueError(f"Run {run_id} needs one successful Windows DB build")
-    name = f"db-bundle-sha1-{sha}"
+    name = f"db-bundle-{asset_key(sha)}"
     response = source_api(f"actions/runs/{run_id}/artifacts?per_page=100")
     artifacts = response["artifacts"]
     if len(artifacts) != response["total_count"]:
@@ -86,7 +132,7 @@ def source_bundle(sha, run_id):
                and a["workflow_run"]["head_sha"] == run["head_sha"]]
     if len(matches) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", matches[0]["digest"] or ""):
         raise ValueError(f"Missing or ambiguous verified Actions artifact {name}")
-    prefix = f"db-proof-sha1-{sha}-"
+    prefix = f"db-proof-{asset_key(sha)}-"
     receipts = [a for a in artifacts if a["name"].startswith(prefix)]
     receipt = None
     if receipts:
@@ -100,7 +146,7 @@ def source_bundle(sha, run_id):
 
 
 def pair_names(sha):
-    return [f"db-sha1-{sha}.{ext}" for ext in ("zip", "sha256")]
+    return [f"db-{asset_key(sha)}.{ext}" for ext in ("zip", "sha256")]
 
 
 def file_digest(path):
@@ -156,18 +202,23 @@ def unpack_pair(outer, sha, temp):
     return verify_pair(*files)
 
 
-def verify_release(info, sha, expected, partial=False):
+def verify_legacy(info, sha, expected):
     if info["tagName"] != f"db-{sha}" or info["name"] != sha:
         raise ValueError("Release title/tag differs from source SHA")
     remote = {asset["name"]: asset["digest"] for asset in info["assets"]}
     if any(name not in expected or digest != expected[name] for name, digest in remote.items()):
         raise ValueError("Existing release asset differs; refusing to overwrite")
-    if not partial and remote != expected:
+    if info["isDraft"] or remote != expected:
         raise ValueError("Published assets differ from the verified Actions pair")
     return set(remote)
 
 
 def tracked_paths(sha, checkout):
+    fmt = object_format(sha)
+    actual_format = subprocess.check_output(["git", "rev-parse", "--show-object-format"],
+                                            cwd=checkout, text=True).strip()
+    if actual_format != fmt:
+        raise ValueError("Source checkout object format differs from the requested commit")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
     if head != sha:
         raise ValueError("Source checkout does not match the upstream commit")
@@ -237,39 +288,71 @@ def publish(sha, run_id, output):
         raise ValueError("Release inputs differ from the verified read-only preparation")
     if receipt and expected != receipt:
         raise ValueError("Release inputs differ from the upstream build receipt")
-    tag = f"db-{sha}"
-    repo_args = ["--repo", DESTINATION]
-    info = release_info(sha)
-    prerelease = run["head_branch"] == "CI-test"
+    legacy = release_info(f"db-{sha}")
+    if legacy is not None:
+        verify_legacy(legacy, sha, expected)
+        verify_public_assets(legacy["tagName"], expected)
+        print(f"Verified existing per-commit release: {legacy['url']}")
+        return
+    tag = weekly_tag(sha)
+    origin = f"{run['head_branch']} https://github.com/{SOURCE}/actions/runs/{run_id}"
+    publish_week(tag, files, expected, origin)
+
+
+def weekly_pair(info, tag, expected):
+    if info["tagName"] != tag or info["name"] != tag or info["isPrerelease"]:
+        raise ValueError(f"Unexpected weekly release identity or channel: {tag}")
+    matches = {a["name"]: a for a in info["assets"] if a["name"] in expected}
+    labels = set()
+    for name, asset in matches.items():
+        if asset["digest"] != expected[name] or asset.get("state") != "uploaded":
+            raise ValueError(f"Existing asset differs from this build: {name}")
+        prefix = name + " | "
+        label = asset.get("label") or ""
+        if not label.startswith(prefix) or not LABEL.fullmatch(label[len(prefix):]):
+            raise ValueError(f"Missing filename or build provenance on existing asset: {name}")
+        labels.add(label[len(prefix):])
+    if len(labels) > 1:
+        raise ValueError("Weekly pair has inconsistent source build labels")
+    return matches
+
+
+def publish_week(tag, files, expected, origin):
+    repo = ["--repo", DESTINATION]
+    info = release_info(tag)
     if info is None:
-        notes = output / "notes.md"
-        notes.write_text(f"Built from [AllTheThings commit {sha}](https://github.com/{SOURCE}/commit/{sha}) "
-                         f"by [Parser Distribution run {run_id}](https://github.com/{SOURCE}/actions/runs/{run_id}).\n",
-                         encoding="utf-8")
-        args = ["release", "create", tag, *repo_args, "--title", sha, "--draft",
-                "--notes-file", str(notes), "--target", os.getenv("GITHUB_SHA", "main"), "--latest=false"]
-        if prerelease:
-            args.append("--prerelease")
-        gh(*args)
-        info = release_info(sha)
-    if info["isDraft"] and info["isPrerelease"] != prerelease:
-        raise ValueError("Existing draft publication channel differs from the source branch")
-    existing = verify_release(info, sha, expected, partial=info["isDraft"])
-    if info["isDraft"]:
-        missing = [str(f) for f in files if f.name not in existing]
-        if missing:
-            gh("release", "upload", tag, *missing, *repo_args)
-        verify_release(release_info(sha), sha, expected)
-        gh("release", "edit", tag, *repo_args, "--draft=false", "--latest=false")
-    elif info["isPrerelease"] and not prerelease:
-        # The same immutable pair can land on master after the CI-test preview.
-        gh("release", "edit", tag, *repo_args, "--prerelease=false", "--latest=false")
-    result = release_info(sha)
-    verify_release(result, sha, expected)
-    if result["isDraft"] or (not prerelease and result["isPrerelease"]):
-        raise ValueError("Release did not reach the requested publication channel")
-    print(result["url"])
+        gh("release", "create", tag, *repo, "--title", tag, "--draft",
+           "--notes", WEEKLY_NOTES, "--target", os.getenv("GITHUB_SHA", "main"), "--latest=false")
+        info = release_info(tag)
+    existing = weekly_pair(info, tag, expected)
+    missing = [path for path in files if path.name not in existing]
+    if missing and info.get("isImmutable") and not info["isDraft"]:
+        raise ValueError(f"{tag} is immutable and cannot accept new assets")
+    if len(info["assets"]) + len(missing) > ASSET_LIMIT:
+        raise ValueError(f"Adding this pair would exceed {tag}'s {ASSET_LIMIT}-asset limit")
+    # Resume an interrupted pair with its original run label. ZIP first, then
+    # the manifest: consumers verify both before replacing their local DB.
+    if existing:
+        name, asset = next(iter(existing.items()))
+        origin = asset["label"][len(name + " | "):]
+    for path in missing:
+        gh("release", "upload", tag, f"{path}#{path.name} | {origin}", *repo)
+    after = release_info(tag)
+    if set(weekly_pair(after, tag, expected)) != set(expected):
+        raise ValueError("Weekly release does not contain the verified pair")
+    if after["isDraft"]:
+        gh("release", "edit", tag, *repo, "--draft=false", "--latest=false")
+    result = release_info(tag)
+    if result["isDraft"] or set(weekly_pair(result, tag, expected)) != set(expected):
+        raise ValueError("Weekly release did not publish the verified pair")
     verify_public_assets(tag, expected)
+    print(result["url"])
+
+
+def published_pair(weekly, tag, expected):
+    if weekly is None or weekly["isDraft"]:
+        return False
+    return set(weekly_pair(weekly, tag, expected)) == set(expected)
 
 
 def recent_receipts():
@@ -278,7 +361,7 @@ def recent_receipts():
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     page = 1
     by_commit = {}
-    pattern = re.compile(r"db-proof-sha1-([0-9a-f]{40})-([0-9a-f]{64})-([0-9a-f]{64})")
+    pattern = re.compile(r"db-proof-(sha1|sha256)-([0-9a-f]+)-([0-9a-f]{64})-([0-9a-f]{64})")
     while True:
         artifacts = source_api(f"actions/artifacts?per_page=100&page={page}")["artifacts"]
         if not artifacts:
@@ -293,8 +376,10 @@ def recent_receipts():
             if (not match or artifact["expired"] or run.get("head_branch") not in TRUSTED_BRANCHES
                 or run.get("repository_id") != run.get("head_repository_id")):
                 continue
-            sha = match[1]
-            by_commit.setdefault(sha, []).append((str(run["id"]), run["head_branch"]))
+            sha = match[2]
+            if not OID.fullmatch(sha) or match[1] != object_format(sha):
+                continue
+            by_commit.setdefault(sha, []).append((str(run["id"]), run["head_branch"], match[3], match[4]))
         if old_page or len(artifacts) < 100:
             break
         page += 1
@@ -302,22 +387,40 @@ def recent_receipts():
     # Process the oldest pending SHA first. One malformed/untrusted receipt
     # cannot starve a newer legitimate build or consume a publication slot.
     count = 0
-    for sha, ids in reversed(by_commit.items()):
-        release = release_info(sha)
-        if release and not release["isDraft"]:
-            names = pair_names(sha)
-            if (release["name"] == sha and len(release["assets"]) == 2 and
-                {a["name"] for a in release["assets"]} == set(names) and
-                all(re.fullmatch(r"sha256:[0-9a-f]{64}", a["digest"] or "") for a in release["assets"])):
-                if not release["isPrerelease"] or not any(branch == "master" for _, branch in ids):
+    weeks = {}
+    for sha, candidates in reversed(by_commit.items()):
+        # A receipt from a PR is untrusted. Its name can only skip work when
+        # every advertised digest already matches the verified, published pair.
+        try:
+            tag = weekly_tag(sha)
+        except (urllib.error.HTTPError, RuntimeError) as error:
+            status = getattr(error, "code", None)
+            if status not in (404, 422) and not re.search(r"HTTP (404|422)\b", str(error)):
+                raise
+            print(f"Skipping receipt for unknown source commit {sha}")
+            continue
+        if tag not in weeks:
+            weeks[tag] = release_info(tag)
+        active = weeks[tag]
+        advertised = {(archive, manifest) for _, _, archive, manifest in candidates}
+        if len(advertised) == 1:
+            archive, manifest = next(iter(advertised))
+            claimed = dict(zip(pair_names(sha), ("sha256:" + archive, "sha256:" + manifest)))
+            try:
+                if published_pair(active, tag, claimed):
                     continue
-                ids = [(i, branch) for i, branch in ids if branch == "master"]
-            else:
-                print(f"Existing incomplete or conflicting public release for {sha}; skipping.")
+            except ValueError:
+                pass  # Resolve conflicting claims against the trusted build below.
+        legacy = release_info(f"db-{sha}")
+        if len(advertised) == 1 and legacy is not None:
+            try:
+                verify_legacy(legacy, sha, claimed)
                 continue
+            except ValueError:
+                pass
         selected = None
         receipts = set()
-        for run_id, branch in dict.fromkeys(ids):
+        for run_id, branch in dict.fromkeys((i, b) for i, b, _, _ in candidates):
             try:
                 _, _, receipt = source_bundle(sha, run_id)
             except ValueError as error:
@@ -329,6 +432,20 @@ def recent_receipts():
         if len(receipts) > 1:
             print(f"Trusted runs disagree on the bundle for {sha}; skipping.")
         elif selected:
+            expected = dict(next(iter(receipts)))
+            try:
+                if legacy is not None:
+                    verify_legacy(legacy, sha, expected)
+                    continue
+                if published_pair(active, tag, expected):
+                    continue
+                if active:
+                    missing = set(expected) - weekly_pair(active, tag, expected).keys()
+                    if len(active["assets"]) + len(missing) > ASSET_LIMIT:
+                        raise ValueError(f"{tag} has insufficient asset slots for the pair")
+            except ValueError as error:
+                print(f"Skipping conflicting release for {sha}: {error}")
+                continue
             yield sha, selected
             count += 1
             if count == 12:

@@ -45,6 +45,10 @@ jobs:
 
   publish:
     needs: prepare
+    # Matrix members in one discovery run can share an ISO week.
+    concurrency:
+      group: db-weekly-release-writer
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

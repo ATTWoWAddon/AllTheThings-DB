@@ -1,40 +1,51 @@
 # AllTheThings DB releases
 
-Download the Windows-built developer database for an exact [AllTheThings](https://github.com/ATTWoWAddon/AllTheThings) commit from [Releases](https://github.com/ATTWoWAddon/AllTheThings-DB/releases).
-Each Release title is the full **source repository commit SHA**. Its tag is
-`db-<SHA>`, and its notes identify the upstream commit and Parser Distribution run.
+Download the Windows-built developer database for a specific
+[AllTheThings](https://github.com/ATTWoWAddon/AllTheThings) commit.
+New builds are added to one Release per week as soon as they are ready.
+[Weekly and historical Releases](https://github.com/ATTWoWAddon/AllTheThings-DB/releases)
 
-## Download a database
+## Download the DB for your checkout
 
 From an AllTheThings checkout, run `.contrib/db-sync/sync-db.sh --source release`
 on macOS or Linux, or `.contrib\db-sync\sync-db.cmd --source release` on Windows.
-Use `--source repo` to restore the Git version or `--source actions` to use the
-upstream Actions artifact. The [sync guide](https://github.com/ATTWoWAddon/AllTheThings/blob/CI-test/.contrib/db-sync/README.md)
-explains old checkouts, local edits and source selection during the Phase 1 trial.
+Use `--source repo` to restore the files in Git or `--source actions` to use
+the upstream Actions artifact. If your clone already uses the checkout hook,
+run `--install-hook` once from the updated sync client to enable weekly lookup.
+[Sync guide](https://github.com/ATTWoWAddon/AllTheThings/blob/CI-test/.contrib/db-sync/README.md)
 
-For a manual download, open the release matching your full SHA. The two assets
-have these names.
+For a manual download, use the source commit's committer date in UTC.
+For example, a commit made on 10 December 2026 belongs to `db-2026-W50`.
+All builds in that ISO week share the tag. Each commit has its own pair of
+assets. The format and ID belong to the AllTheThings source commit.
 
-- `db-sha1-<SHA>.zip` contains the files for the source checkout's `db/` directory.
-- `db-sha1-<SHA>.sha256` lists the SHA-256 digest of each extracted file.
+| Asset | Contents |
+| --- | --- |
+| `db-<object-format>-<full-commit-ID>.zip` | Files to install in `db/` |
+| `db-<object-format>-<full-commit-ID>.sha256` | SHA-256 checksum for each file in the ZIP |
 
-GitHub also lists automatic source archives of this publisher repository. The
-Windows-built databases are the assets whose names begin with `db-sha1-`.
+The object format is `sha1` for 40-digit hexadecimal Git IDs or `sha256` for
+64-digit IDs. File verification uses SHA-256 in both cases. The earlier
+`db-<full-commit-ID>` Releases and their asset URLs remain available.
 
 ## How publication works
 
 The source project's **Parser Distribution** workflow rebuilds eight game
-versions on Windows, includes the tracked PTR and beta snapshots, and verifies
-that the full distribution matches the source commit's `db/` files. Trusted
-builds publish checksums for the ZIP and manifest in their Actions metadata.
+versions on Windows, includes the tracked PTR and beta snapshots, and compares
+each file with the tracked DB. Trusted builds publish the ZIP and manifest
+digests in their Actions metadata.
 
 This repository's **Publish DB** workflow discovers those builds. Its read-only
 preparation job retrieves the Actions bundle. If GitHub restricts cross-repository
 artifact downloads, the job reproduces the files from the exact tracked snapshot
-and requires both digests to match the Windows build. The publisher verifies the
-release assets and their public download URLs. CI-test builds use prereleases.
+and requires both digests to match the Windows build.
 
-To publish a ready build immediately, run [Publish DB](https://github.com/ATTWoWAddon/AllTheThings-DB/actions/workflows/publish.yml)
-on `main` with `source_sha` set to the full upstream commit and `run_id` set to
-its trusted Parser Distribution run ID. A retry can complete an interrupted
-draft or verify an existing release with the same assets.
+A weekly Release contains verified developer builds from `master` and `CI-test`.
+Each asset's label identifies the source branch and build run. The publisher
+verifies existing assets before adding missing files and checks the public
+downloads against the expected hashes. Retrying a build keeps matching assets
+in place. A manual rebuild uses the original source commit's week.
+
+To publish a ready build immediately, run **Publish DB** on `main` with
+`source_sha` set to the full upstream commit ID and `run_id` set to its
+trusted Parser Distribution run ID. [Publish DB](https://github.com/ATTWoWAddon/AllTheThings-DB/actions/workflows/publish.yml)
