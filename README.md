@@ -25,8 +25,8 @@ assets. The format and ID belong to the AllTheThings source commit.
 | `db-<object-format>-<full-commit-ID>.sha256` | SHA-256 checksum for each file in the ZIP |
 
 The object format is `sha1` for 40-digit hexadecimal Git IDs or `sha256` for
-64-digit IDs. File verification uses SHA-256 in both cases. The earlier
-`db-<full-commit-ID>` Releases and their asset URLs remain available.
+64-digit IDs. File verification uses SHA-256 in both cases. The client can
+also read older `db-<full-commit-ID>` Releases while they are available.
 
 ## How publication works
 
@@ -39,6 +39,13 @@ This repository's **Publish DB** workflow discovers those builds. Its read-only
 preparation job retrieves the Actions bundle. If GitHub restricts cross-repository
 artifact downloads, the job reproduces the files from the exact tracked snapshot
 and requires both digests to match the Windows build.
+
+Scheduled publication checks that a missing push build still belongs to its
+original branch, both during discovery and before writing. A normal push keeps
+earlier commits eligible. After a rebase or force-push, the scheduler skips
+removed commits even while their seven-day Actions receipts are available.
+This check leaves published assets in place. Maintainers can explicitly
+publish a trusted run or request a supported historical rebuild on `master`.
 
 A weekly Release contains verified developer builds from `master` and `CI-test`.
 Each asset's label identifies the source branch and build run. The publisher

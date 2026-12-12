@@ -1,5 +1,7 @@
 import hashlib
+import os
 import subprocess
+import urllib.error
 from datetime import datetime, timezone
 import sys
 import tempfile
@@ -152,6 +154,60 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(weeks.call_count, 2)
             releases.assert_called_once_with(tag)
             audit.assert_not_called()
+
+    def test_schedule_checks_only_missing_pushes_against_their_original_branch(self):
+        zip_hash, manifest_hash = "a" * 64, "b" * 64
+        receipt = dict(zip(publish.pair_names(SHA), ("sha256:" + zip_hash, "sha256:" + manifest_hash)))
+        proof = {"name": f"db-proof-{publish.asset_key(SHA)}-{zip_hash}-{manifest_hash}",
+                 "created_at": datetime.now(timezone.utc).isoformat(), "expired": False,
+                 "workflow_run": {"id": 7, "head_branch": "CI-test", "repository_id": 1,
+                                  "head_repository_id": 1}}
+        for status in ("identical", "ahead", "diverged", "behind"):
+            with self.subTest(status=status), \
+                 patch.object(publish, "source_api", side_effect=[{"artifacts": [proof]}, {"status": status}]) as api, \
+                 patch.object(publish, "weekly_tag", return_value="db-2026-W50"), \
+                 patch.object(publish, "release_info", return_value=None), \
+                 patch.object(publish, "source_bundle", return_value=(RUN, {}, receipt)):
+                expected = [(SHA, "7")] if status in ("identical", "ahead") else []
+                self.assertEqual(list(publish.recent_receipts()), expected)
+                api.assert_called_with(f"compare/{SHA}...CI-test?per_page=1")
+
+    def test_schedule_preserves_manual_backfills_and_fails_closed_on_api_errors(self):
+        manual = dict(RUN, event="workflow_dispatch", head_branch="master", head_sha="2" * 40)
+        with patch.object(publish, "source_api") as api:
+            self.assertTrue(publish.eligible_for_schedule(manual, SHA))
+            api.assert_not_called()
+        for error in (urllib.error.HTTPError("compare", 404, "Not Found", None, None),
+                      RuntimeError("gh: Not Found (HTTP 404)")):
+            with patch.object(publish, "source_api", side_effect=error):
+                self.assertFalse(publish.eligible_for_schedule(RUN, SHA))
+        with patch.object(publish, "source_api", side_effect=RuntimeError("HTTP 503")):
+            with self.assertRaisesRegex(RuntimeError, "503"):
+                publish.eligible_for_schedule(RUN, SHA)
+        with patch.object(publish, "source_api", return_value={"status": "unknown"}):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected comparison status"):
+                publish.eligible_for_schedule(RUN, SHA)
+
+    def test_queued_schedule_rechecks_reachability_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            for name in publish.pair_names(SHA):
+                (output / name).write_bytes(b"test")
+            expected = {name: publish.file_digest(output / name) for name in publish.pair_names(SHA)}
+            record = {"commit": SHA, "run_id": "7", "artifact_digest": "bundle-hash", "assets": expected}
+            (output / "verification.json").write_text(publish.json.dumps(record))
+            with patch.object(publish, "source_bundle", return_value=(RUN, {"digest": "bundle-hash"}, expected)), \
+                 patch.object(publish, "verify_pair"), patch.object(publish, "release_info", return_value=None), \
+                 patch.object(publish, "weekly_tag", return_value="db-2026-W50"), \
+                 patch.object(publish, "source_api", return_value={"status": "diverged"}) as api, \
+                 patch.object(publish, "publish_week") as write:
+                with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"):
+                    publish.publish(SHA, "7", output)
+                api.assert_called_once_with(f"compare/{SHA}...CI-test?per_page=1")
+                write.assert_not_called()
+                with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+                    publish.publish(SHA, "7", output)
+                write.assert_called_once()
 
     def test_release_inventory_reads_all_asset_pages(self):
         import json

@@ -112,6 +112,29 @@ def trusted_run(run, sha):
     raise ValueError("Only upstream master or CI-test pushes and verified master rebuilds qualify")
 
 
+def eligible_for_schedule(run, sha):
+    # A manual master backfill already passed the ancestry check in trusted_run.
+    if run["event"] != "push":
+        return True
+    branch = run["head_branch"]
+    try:
+        comparison = source_api(f"compare/{sha}...{branch}?per_page=1")
+    except (urllib.error.HTTPError, RuntimeError) as error:
+        if getattr(error, "code", None) != 404 and not re.search(r"HTTP 404\b", str(error)):
+            raise
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+        print(f"Skipping {sha}: no comparison available with {branch}")
+        return False
+    status = comparison["status"]
+    if status in ("identical", "ahead"):
+        return True
+    if status not in ("behind", "diverged"):
+        raise RuntimeError(f"Unexpected comparison status for {sha} and {branch}: {status}")
+    print(f"Skipping {sha}: no longer reachable from {branch}")
+    return False
+
+
 def source_bundle(sha, run_id):
     if not OID.fullmatch(sha) or not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Expected a full lowercase source SHA and a positive run ID")
@@ -296,6 +319,9 @@ def publish(sha, run_id, output):
         return
     tag = weekly_tag(sha)
     origin = f"{run['head_branch']} https://github.com/{SOURCE}/actions/runs/{run_id}"
+    # The branch can move while a scheduled build is preparing or waiting to write.
+    if os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch" and not eligible_for_schedule(run, sha):
+        return
     publish_week(tag, files, expected, origin)
 
 
@@ -422,11 +448,11 @@ def recent_receipts():
         receipts = set()
         for run_id, branch in dict.fromkeys((i, b) for i, b, _, _ in candidates):
             try:
-                _, _, receipt = source_bundle(sha, run_id)
+                run, _, receipt = source_bundle(sha, run_id)
             except ValueError as error:
                 print(f"Skipping ineligible run {run_id}: {error}")
                 continue
-            if receipt:
+            if receipt and eligible_for_schedule(run, sha):
                 receipts.add(tuple(sorted(receipt.items())))
                 selected = run_id if branch == "master" else selected or run_id
         if len(receipts) > 1:
