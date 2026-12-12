@@ -176,7 +176,9 @@ def pair_names(sha, algorithm=LEGACY_FILE_HASH):
 
 
 def parse_receipt(sha, payload):
-    fields = payload.split("-")
+    # Algorithm names can contain hyphens (e.g. sha3-256). Only the final
+    # two fields are fixed-width digests of the ZIP and manifest.
+    fields = payload.rsplit("-", 2)
     # Older receipts carried only the ZIP and manifest digests.
     algorithm = fields.pop(0) if len(fields) == 3 else LEGACY_FILE_HASH
     if len(fields) != 2 or not all(ASSET_HASH.fullmatch(d) for d in fields):

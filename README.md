@@ -41,6 +41,12 @@ receipts omit that field and always mean `sha256`. Unknown algorithms are
 rejected. The two asset digests remain SHA-256 independently of Git IDs and
 per-file hashes.
 
+For a future migration, use one canonical token for the manifest extension,
+receipt and client record. For example, `sha3-256` and `sha384` would mean
+SHA3-256 and SHA-384. SHA3-256 and SHA-256 have the same digest width.
+The publisher validates the token against its supported algorithms before
+checking any file. These examples are exercised only in migration tests.
+
 This repository's **Publish DB** workflow discovers those builds. Its read-only
 preparation job retrieves the Actions bundle. If GitHub restricts cross-repository
 artifact downloads, the job reproduces the files from the exact tracked snapshot
