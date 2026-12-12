@@ -33,7 +33,13 @@ also read older `db-<full-commit-ID>` Releases while they are available.
 The source project's **Parser Distribution** workflow rebuilds eight game
 versions on Windows, includes the tracked PTR and beta snapshots, and compares
 each file with the tracked DB. Trusted builds publish the ZIP and manifest
-digests in their Actions metadata.
+digests in their Actions metadata. The receipt name has the form
+`db-proof-<object-format>-<commit-ID>-<file-hash>-<zip-digest>-<manifest-digest>`.
+The `<file-hash>` field identifies the algorithm for files inside the ZIP,
+matching the manifest extension. Only `sha256` is supported today. Older
+receipts omit that field and always mean `sha256`. Unknown algorithms are
+rejected. The two asset digests remain SHA-256 independently of Git IDs and
+per-file hashes.
 
 This repository's **Publish DB** workflow discovers those builds. Its read-only
 preparation job retrieves the Actions bundle. If GitHub restricts cross-repository

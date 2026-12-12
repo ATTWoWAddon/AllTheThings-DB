@@ -52,10 +52,38 @@ class PublisherTests(unittest.TestCase):
             valid = hashlib.sha256(b"<Ui/>").hexdigest()
             manifest.write_text(f"{valid}  Standard/Database.xml\n")
             publish.verify_pair(archive, manifest)
+            for suffix in (".sha512", ".sha256.bak", ""):
+                with self.subTest(suffix=suffix):
+                    other = manifest.with_suffix(suffix)
+                    other.write_bytes(manifest.read_bytes())
+                    with self.assertRaises(ValueError):
+                        publish.verify_pair(archive, other)
             for bad in ("", f"{valid}  ../other\n", f"{'0'*64}  Standard/Database.xml\n"):
                 manifest.write_text(bad)
                 with self.assertRaises(ValueError):
                     publish.verify_pair(archive, manifest)
+
+    def test_file_hash_rotation_preserves_asset_digests_and_legacy_names(self):
+        # Simulate adding a second reader without enabling it for publication.
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(publish.FILE_HASHES, {"sha512": hashlib.sha512}), \
+             patch.object(publish, "tracked_paths", return_value=["data.lua"]):
+            root = Path(temp)
+            (root / "db").mkdir()
+            data = b"return 1\n"
+            (root / "db/data.lua").write_bytes(data)
+            archive, manifest = [root / n for n in publish.pair_names(SHA, "sha512")]
+            publish.reproduce(SHA, root, archive, manifest)
+            self.assertEqual(publish.verify_pair(archive, manifest),
+                             {"data.lua": hashlib.sha512(data).hexdigest()})
+            payload = "-".join(hashlib.sha256(f.read_bytes()).hexdigest() for f in (archive, manifest))
+            receipt = publish.parse_receipt(SHA, "sha512-" + payload)
+            self.assertEqual(receipt, {f.name: publish.file_digest(f) for f in (archive, manifest)})
+            self.assertIn(f"db-sha1-{SHA}.sha256", publish.parse_receipt(SHA, payload))
+            with patch.object(publish, "source_bundle", return_value=(RUN, {"digest": "test"}, receipt)), \
+                 patch.object(publish, "download", return_value=False):
+                publish.prepare(SHA, "123", root / "output", root)
+            self.assertEqual((root / "output" / manifest.name).read_bytes(), manifest.read_bytes())
 
     def test_digest_is_required_for_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -95,7 +123,7 @@ class PublisherTests(unittest.TestCase):
             with patch.object(publish, "source_api", return_value=metadata(timestamp)):
                 self.assertEqual(publish.weekly_tag(SHA), tag)
 
-    def test_sha256_git_checkout_and_receipt(self):
+    def test_sha256_git_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
             def git(*args):
@@ -112,22 +140,50 @@ class PublisherTests(unittest.TestCase):
                 publish.tracked_paths(SHA, repo)
             names = publish.pair_names(sha)
             self.assertEqual(names[0], f"db-sha256-{sha}.zip")
-            run = dict(RUN, head_sha=sha)
-            key = f"sha256-{sha}"
-            origin = {"id": 7, "head_sha": sha}
-            zip_digest, manifest_digest = "a" * 64, "b" * 64
-            artifact = {"name": f"db-bundle-{key}", "workflow_run": origin, "expired": False,
-                        "digest": "sha256:" + "e" * 64}
-            receipt = dict(artifact, name=f"db-proof-{key}-{zip_digest}-{manifest_digest}")
-            replies = [run, {"jobs": [{"name": "build", "labels": ["windows-latest"], "conclusion": "success"}]},
-                       {"total_count": 2, "artifacts": [artifact, receipt]}]
-            with patch.object(publish, "workflow_id", return_value=12345), \
-                 patch.object(publish, "source_api", side_effect=replies):
-                self.assertEqual(publish.source_bundle(sha, "7")[2], {
-                    names[0]: "sha256:" + zip_digest, names[1]: "sha256:" + manifest_digest})
             for bad in ("a" * 41, "a" * 63, "A" * 64, "x" * 40):
                 with self.assertRaises(ValueError):
                     publish.pair_names(bad)
+
+    def receipt_responses(self, sha, fields):
+        key = publish.asset_key(sha)
+        origin = {"id": 7, "head_sha": sha, "head_branch": "CI-test",
+                  "repository_id": 1, "head_repository_id": 1}
+        artifact = {"name": f"db-bundle-{key}", "workflow_run": origin, "expired": False,
+                    "created_at": datetime.now(timezone.utc).isoformat(), "digest": "sha256:" + "e" * 64}
+        proof = dict(artifact, name=f"db-proof-{key}-{fields}")
+        jobs = [{"name": "build", "labels": ["windows-latest"], "conclusion": "success"}]
+        return [dict(RUN, head_sha=sha), {"jobs": jobs}, {"total_count": 2, "artifacts": [artifact, proof]}]
+
+    @patch.object(publish, "workflow_id", return_value=12345)
+    def test_explicit_and_legacy_file_hashes_for_both_git_formats(self, _):
+        archive, manifest = "a" * 64, "b" * 64
+        for sha in (SHA, "2" * 64):
+            expected = dict(zip(publish.pair_names(sha), ("sha256:" + archive, "sha256:" + manifest)))
+            for prefix in ("sha256-", ""):
+                with self.subTest(sha=sha, prefix=prefix):
+                    replies = self.receipt_responses(sha, f"{prefix}{archive}-{manifest}")
+                    with patch.object(publish, "source_api", side_effect=replies):
+                        self.assertEqual(publish.source_bundle(sha, "7")[2], expected)
+                    # Discover the same proof and audit it against the original run.
+                    discovery = [replies[-1], *replies, {"status": "ahead"}]
+                    with patch.object(publish, "source_api", side_effect=discovery), \
+                         patch.object(publish, "weekly_tag", return_value="db-2026-W50"), \
+                         patch.object(publish, "release_info", return_value=None):
+                        self.assertEqual(list(publish.recent_receipts()), [(sha, "7")])
+
+    @patch.object(publish, "workflow_id", return_value=12345)
+    def test_invalid_receipts_are_rejected_and_never_scheduled(self, _):
+        archive, manifest = "a" * 64, "b" * 64
+        for fields in (f"sha512-{archive}-{manifest}", f"sha256-{archive[:-1]}-{manifest}",
+                       f"sha256-{archive}-{manifest}0", f"sha256-{archive}-{manifest.upper()}",
+                       f"sha256-{archive}-{manifest}-extra", f"{archive}-{manifest[:-1]}"):
+            with self.subTest(fields=fields):
+                replies = self.receipt_responses(SHA, fields)
+                with patch.object(publish, "source_api", side_effect=replies), self.assertRaises(ValueError):
+                    publish.source_bundle(SHA, "7")
+                with patch.object(publish, "source_api", return_value=replies[-1]), \
+                     patch.object(publish, "weekly_tag", side_effect=AssertionError("Invalid proof reached lookup")):
+                    self.assertEqual(list(publish.recent_receipts()), [])
 
     def test_discovery_reuses_week_and_skips_verified_pairs(self):
         shas = (SHA, "a" * 64)
@@ -140,7 +196,9 @@ class PublisherTests(unittest.TestCase):
             for name, digest in zip(publish.pair_names(sha), (zip_hash, manifest_hash)):
                 inventory["assets"].append({"name": name, "digest": "sha256:" + digest,
                                             "state": "uploaded", "label": f"{name} | {origin}"})
-            receipts.append({"name": f"db-proof-{publish.asset_key(sha)}-{zip_hash}-{manifest_hash}",
+            # Both name formats must advertise the exact pair for the fast path.
+            prefix = "sha256-" if sha == SHA else ""
+            receipts.append({"name": f"db-proof-{publish.asset_key(sha)}-{prefix}{zip_hash}-{manifest_hash}",
                              "created_at": datetime.now(timezone.utc).isoformat(), "expired":False,
                              "workflow_run":{"id":7, "head_branch":"CI-test", "repository_id":1,
                                              "head_repository_id":1}})

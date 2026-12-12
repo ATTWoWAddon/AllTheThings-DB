@@ -28,7 +28,11 @@ WEEKLY_NOTES = (
     "[source commit](https://github.com/ATTWoWAddon/AllTheThings/commits)."
 )
 LABEL = re.compile(r"(?:master|CI-test) https://github\.com/ATTWoWAddon/AllTheThings/actions/runs/[1-9][0-9]*")
-HASH = re.compile(r"[0-9a-f]{64}")
+# GitHub's asset digests and the two build receipt digests stay SHA-256.
+# The per-file algorithm is carried by the manifest suffix and new receipts.
+ASSET_HASH = re.compile(r"[0-9a-f]{64}")
+LEGACY_FILE_HASH = "sha256"
+FILE_HASHES = {"sha256": hashlib.sha256}
 TRUSTED_BRANCHES = ("master", "CI-test")
 
 
@@ -161,15 +165,30 @@ def source_bundle(sha, run_id):
     if receipts:
         if len(receipts) != 1 or receipts[0]["expired"] or receipts[0]["workflow_run"] != matches[0]["workflow_run"]:
             raise ValueError("Ambiguous or expired source build receipt")
-        fields = receipts[0]["name"][len(prefix):].split("-")
-        if len(fields) != 2 or not all(HASH.fullmatch(d) for d in fields):
-            raise ValueError("Malformed source build receipt")
-        receipt = {name: "sha256:" + value for name, value in zip(pair_names(sha), fields)}
+        receipt = parse_receipt(sha, receipts[0]["name"][len(prefix):])
     return run, matches[0], receipt
 
 
-def pair_names(sha):
-    return [f"db-{asset_key(sha)}.{ext}" for ext in ("zip", "sha256")]
+def pair_names(sha, algorithm=LEGACY_FILE_HASH):
+    if algorithm not in FILE_HASHES:
+        raise ValueError("Unsupported file hash algorithm")
+    return [f"db-{asset_key(sha)}.{ext}" for ext in ("zip", algorithm)]
+
+
+def parse_receipt(sha, payload):
+    fields = payload.split("-")
+    # Older receipts carried only the ZIP and manifest digests.
+    algorithm = fields.pop(0) if len(fields) == 3 else LEGACY_FILE_HASH
+    if len(fields) != 2 or not all(ASSET_HASH.fullmatch(d) for d in fields):
+        raise ValueError("Malformed source build receipt")
+    return {name: "sha256:" + value for name, value in zip(pair_names(sha, algorithm), fields)}
+
+
+def manifest_hash(manifest):
+    algorithm = manifest.suffix[1:]
+    if algorithm not in FILE_HASHES:
+        raise ValueError("Unsupported file hash algorithm")
+    return FILE_HASHES[algorithm]
 
 
 def file_digest(path):
@@ -193,32 +212,34 @@ def download(artifact, target):
 
 
 def verify_pair(archive, manifest):
+    new_hash = manifest_hash(manifest)
+    width = new_hash().digest_size * 2
+    checksum = re.compile(rf"[0-9a-f]{{{width}}}")
     expected = {}
     for line in manifest.read_text(encoding="utf-8-sig").splitlines():
         digest, sep, name = line.partition("  ")
         path = PurePosixPath(name)
-        if (not sep or not HASH.fullmatch(digest) or name in expected or not path.parts or
+        if (not sep or not checksum.fullmatch(digest) or name in expected or not path.parts or
             path.is_absolute() or ".." in path.parts or path.as_posix() != name or "\\" in name):
             raise ValueError("Invalid or duplicate DB checksum entry")
         expected[name] = digest
     with zipfile.ZipFile(archive) as db:
         members = db.infolist()
         if not expected or len(members) != len(expected) or set(db.namelist()) != expected.keys():
-            raise ValueError("DB ZIP contents differ from the SHA-256 manifest")
+            raise ValueError("DB ZIP contents differ from the checksum manifest")
         for member in members:
             with db.open(member) as data:
-                if member.is_dir() or hashlib.file_digest(data, "sha256").hexdigest() != expected[member.filename]:
+                if member.is_dir() or hashlib.file_digest(data, new_hash).hexdigest() != expected[member.filename]:
                     raise ValueError(f"Checksum mismatch: {member.filename}")
     print(f"Verified {len(expected)} DB files.")
     return expected
 
 
-def unpack_pair(outer, sha, temp):
-    names = pair_names(sha)
+def unpack_pair(outer, files):
+    names = [path.name for path in files]
     with zipfile.ZipFile(outer) as bundle:
         if sorted(bundle.namelist()) != sorted(names):
             raise ValueError("Actions artifact must contain exactly the two source-SHA assets")
-        files = [temp / name for name in names]
         for path in files:
             with bundle.open(path.name) as src, path.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
@@ -249,10 +270,10 @@ def tracked_paths(sha, checkout):
     return sorted(p.decode("utf-8")[3:] for p in tracked.split(b"\0") if p)
 
 
-def reproduce(sha, checkout, output):
+def reproduce(sha, checkout, archive, manifest):
     # The receipt independently verifies the bytes of both reconstructed files.
     paths = tracked_paths(sha, checkout)
-    archive, manifest = [output / name for name in pair_names(sha)]
+    new_hash = manifest_hash(manifest)
     checksums = []
     with zipfile.ZipFile(archive, "w") as bundle:
         for name in paths:
@@ -261,26 +282,27 @@ def reproduce(sha, checkout, output):
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
             bundle.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
-            checksums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            checksums.append(f"{new_hash(data).hexdigest()}  {name}\n")
     manifest.write_bytes("".join(checksums).encode("utf-8"))
 
 
 def prepare(sha, run_id, output, checkout):
     _, artifact, receipt = source_bundle(sha, run_id)
     output.mkdir(parents=True, exist_ok=True)
-    files = [output / name for name in pair_names(sha)]
+    files = [output / name for name in (receipt or pair_names(sha))]
     with tempfile.TemporaryDirectory() as directory:
         outer = Path(directory) / "upstream.zip"
         if download(artifact, outer):
-            expected = unpack_pair(outer, sha, output)
+            expected = unpack_pair(outer, files)
             if not receipt:
                 # Older runs can contain a valid bundle that predates the Git parity gate.
-                tracked = {name: file_digest(checkout / "db" / name).split(":", 1)[1]
+                new_hash = manifest_hash(files[1])
+                tracked = {name: new_hash((checkout / "db" / name).read_bytes()).hexdigest()
                            for name in tracked_paths(sha, checkout)}
                 if tracked != expected:
                     raise ValueError("Historical artifact differs from its tracked Git snapshot")
         elif receipt:
-            reproduce(sha, checkout, output)
+            reproduce(sha, checkout, *files)
             verify_pair(*files)
         else:
             raise ValueError("Cannot download the verified source artifact, and this build has no public receipt. "
@@ -303,7 +325,7 @@ def verify_public_assets(tag, expected):
 
 def publish(sha, run_id, output):
     run, artifact, receipt = source_bundle(sha, run_id)
-    files = [output / name for name in pair_names(sha)]
+    files = [output / name for name in (receipt or pair_names(sha))]
     verify_pair(*files)
     expected = {f.name: file_digest(f) for f in files}
     record = json.loads((output / "verification.json").read_text(encoding="utf-8"))
@@ -387,7 +409,7 @@ def recent_receipts():
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     page = 1
     by_commit = {}
-    pattern = re.compile(r"db-proof-(sha1|sha256)-([0-9a-f]+)-([0-9a-f]{64})-([0-9a-f]{64})")
+    pattern = re.compile(r"db-proof-(sha1|sha256)-([0-9a-f]+)-(.+)")
     while True:
         artifacts = source_api(f"actions/artifacts?per_page=100&page={page}")["artifacts"]
         if not artifacts:
@@ -405,7 +427,11 @@ def recent_receipts():
             sha = match[2]
             if not OID.fullmatch(sha) or match[1] != object_format(sha):
                 continue
-            by_commit.setdefault(sha, []).append((str(run["id"]), run["head_branch"], match[3], match[4]))
+            try:
+                receipt = parse_receipt(sha, match[3])
+            except ValueError:
+                continue
+            by_commit.setdefault(sha, []).append((str(run["id"]), run["head_branch"], tuple(receipt.items())))
         if old_page or len(artifacts) < 100:
             break
         page += 1
@@ -428,10 +454,9 @@ def recent_receipts():
         if tag not in weeks:
             weeks[tag] = release_info(tag)
         active = weeks[tag]
-        advertised = {(archive, manifest) for _, _, archive, manifest in candidates}
+        advertised = {receipt for _, _, receipt in candidates}
         if len(advertised) == 1:
-            archive, manifest = next(iter(advertised))
-            claimed = dict(zip(pair_names(sha), ("sha256:" + archive, "sha256:" + manifest)))
+            claimed = dict(next(iter(advertised)))
             try:
                 if published_pair(active, tag, claimed):
                     continue
@@ -446,7 +471,7 @@ def recent_receipts():
                 pass
         selected = None
         receipts = set()
-        for run_id, branch in dict.fromkeys((i, b) for i, b, _, _ in candidates):
+        for run_id, branch in dict.fromkeys((i, b) for i, b, _ in candidates):
             try:
                 run, _, receipt = source_bundle(sha, run_id)
             except ValueError as error:
