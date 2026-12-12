@@ -34,18 +34,11 @@ The source project's **Parser Distribution** workflow rebuilds eight game
 versions on Windows, includes the tracked PTR and beta snapshots, and compares
 each file with the tracked DB. Trusted builds publish the ZIP and manifest
 digests in their Actions metadata. The receipt name has the form
-`db-proof-<object-format>-<commit-ID>-<file-hash>-<zip-digest>-<manifest-digest>`.
-The `<file-hash>` field identifies the algorithm for files inside the ZIP,
-matching the manifest extension. Only `sha256` is supported today. Older
-receipts omit that field and always mean `sha256`. Unknown algorithms are
-rejected. The two asset digests remain SHA-256 independently of Git IDs and
-per-file hashes.
-
-For a future migration, use one canonical token for the manifest extension,
-receipt and client record. For example, `sha3-256` and `sha384` would mean
-SHA3-256 and SHA-384. SHA3-256 and SHA-256 have the same digest width.
-The publisher validates the token against its supported algorithms before
-checking any file. These examples are exercised only in migration tests.
+`db-proof-<object-format>-<commit-ID>-sha256-<zip-digest>-<manifest-digest>`.
+The required `sha256` field identifies the algorithm used for each file in the
+ZIP and matches the manifest extension. The publisher rejects receipts with
+a missing or unsupported algorithm. It checks the ZIP and manifest themselves
+against their separate SHA-256 digests.
 
 This repository's **Publish DB** workflow discovers those builds. Its read-only
 preparation job retrieves the Actions bundle. If GitHub restricts cross-repository

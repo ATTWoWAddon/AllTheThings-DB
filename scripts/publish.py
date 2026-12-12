@@ -29,10 +29,11 @@ WEEKLY_NOTES = (
 )
 LABEL = re.compile(r"(?:master|CI-test) https://github\.com/ATTWoWAddon/AllTheThings/actions/runs/[1-9][0-9]*")
 # GitHub's asset digests and the two build receipt digests stay SHA-256.
-# The per-file algorithm is carried by the manifest suffix and new receipts.
 ASSET_HASH = re.compile(r"[0-9a-f]{64}")
-LEGACY_FILE_HASH = "sha256"
-FILE_HASHES = {"sha256": hashlib.sha256}
+# One per-file hash determines both the manifest format and the receipt token.
+FILE_HASH = hashlib.sha256
+FILE_HASH_ALGORITHM = FILE_HASH().name.replace("_", "-")
+FILE_HASH_HEX_LENGTH = FILE_HASH().digest_size * 2
 TRUSTED_BRANCHES = ("master", "CI-test")
 
 
@@ -169,28 +170,23 @@ def source_bundle(sha, run_id):
     return run, matches[0], receipt
 
 
-def pair_names(sha, algorithm=LEGACY_FILE_HASH):
-    if algorithm not in FILE_HASHES:
-        raise ValueError("Unsupported file hash algorithm")
-    return [f"db-{asset_key(sha)}.{ext}" for ext in ("zip", algorithm)]
+def pair_names(sha):
+    return [f"db-{asset_key(sha)}.{ext}" for ext in ("zip", FILE_HASH_ALGORITHM)]
 
 
 def parse_receipt(sha, payload):
-    # Algorithm names can contain hyphens (e.g. sha3-256). Only the final
-    # two fields are fixed-width digests of the ZIP and manifest.
+    # The canonical algorithm name can contain hyphens.
     fields = payload.rsplit("-", 2)
-    # Older receipts carried only the ZIP and manifest digests.
-    algorithm = fields.pop(0) if len(fields) == 3 else LEGACY_FILE_HASH
-    if len(fields) != 2 or not all(ASSET_HASH.fullmatch(d) for d in fields):
+    if len(fields) != 3 or not all(ASSET_HASH.fullmatch(d) for d in fields[1:]):
         raise ValueError("Malformed source build receipt")
-    return {name: "sha256:" + value for name, value in zip(pair_names(sha, algorithm), fields)}
-
-
-def manifest_hash(manifest):
-    algorithm = manifest.suffix[1:]
-    if algorithm not in FILE_HASHES:
+    if fields[0] != FILE_HASH_ALGORITHM:
         raise ValueError("Unsupported file hash algorithm")
-    return FILE_HASHES[algorithm]
+    return {name: "sha256:" + value for name, value in zip(pair_names(sha), fields[1:])}
+
+
+def check_manifest_name(manifest):
+    if manifest.suffix != f".{FILE_HASH_ALGORITHM}":
+        raise ValueError("Unsupported file hash algorithm in manifest name")
 
 
 def file_digest(path):
@@ -214,9 +210,8 @@ def download(artifact, target):
 
 
 def verify_pair(archive, manifest):
-    new_hash = manifest_hash(manifest)
-    width = new_hash().digest_size * 2
-    checksum = re.compile(rf"[0-9a-f]{{{width}}}")
+    check_manifest_name(manifest)
+    checksum = re.compile(rf"[0-9a-f]{{{FILE_HASH_HEX_LENGTH}}}")
     expected = {}
     for line in manifest.read_text(encoding="utf-8-sig").splitlines():
         digest, sep, name = line.partition("  ")
@@ -231,7 +226,7 @@ def verify_pair(archive, manifest):
             raise ValueError("DB ZIP contents differ from the checksum manifest")
         for member in members:
             with db.open(member) as data:
-                if member.is_dir() or hashlib.file_digest(data, new_hash).hexdigest() != expected[member.filename]:
+                if member.is_dir() or hashlib.file_digest(data, FILE_HASH).hexdigest() != expected[member.filename]:
                     raise ValueError(f"Checksum mismatch: {member.filename}")
     print(f"Verified {len(expected)} DB files.")
     return expected
@@ -275,7 +270,7 @@ def tracked_paths(sha, checkout):
 def reproduce(sha, checkout, archive, manifest):
     # The receipt independently verifies the bytes of both reconstructed files.
     paths = tracked_paths(sha, checkout)
-    new_hash = manifest_hash(manifest)
+    check_manifest_name(manifest)
     checksums = []
     with zipfile.ZipFile(archive, "w") as bundle:
         for name in paths:
@@ -284,22 +279,21 @@ def reproduce(sha, checkout, archive, manifest):
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
             bundle.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
-            checksums.append(f"{new_hash(data).hexdigest()}  {name}\n")
+            checksums.append(f"{FILE_HASH(data).hexdigest()}  {name}\n")
     manifest.write_bytes("".join(checksums).encode("utf-8"))
 
 
 def prepare(sha, run_id, output, checkout):
     _, artifact, receipt = source_bundle(sha, run_id)
     output.mkdir(parents=True, exist_ok=True)
-    files = [output / name for name in (receipt or pair_names(sha))]
+    files = [output / name for name in pair_names(sha)]
     with tempfile.TemporaryDirectory() as directory:
         outer = Path(directory) / "upstream.zip"
         if download(artifact, outer):
             expected = unpack_pair(outer, files)
             if not receipt:
                 # Older runs can contain a valid bundle that predates the Git parity gate.
-                new_hash = manifest_hash(files[1])
-                tracked = {name: new_hash((checkout / "db" / name).read_bytes()).hexdigest()
+                tracked = {name: FILE_HASH((checkout / "db" / name).read_bytes()).hexdigest()
                            for name in tracked_paths(sha, checkout)}
                 if tracked != expected:
                     raise ValueError("Historical artifact differs from its tracked Git snapshot")
@@ -327,7 +321,7 @@ def verify_public_assets(tag, expected):
 
 def publish(sha, run_id, output):
     run, artifact, receipt = source_bundle(sha, run_id)
-    files = [output / name for name in (receipt or pair_names(sha))]
+    files = [output / name for name in pair_names(sha)]
     verify_pair(*files)
     expected = {f.name: file_digest(f) for f in files}
     record = json.loads((output / "verification.json").read_text(encoding="utf-8"))
